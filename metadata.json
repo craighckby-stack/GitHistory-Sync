@@ -1,0 +1,6 @@
+{
+  "name": "GitHistory Sync",
+  "description": "Aggregate, classify with Dual-LLM (Gemini 4 Carbon High Thinking + NVIDIA NIM), and archive multi-branch GitHub commit history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
