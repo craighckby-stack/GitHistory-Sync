@@ -30,7 +30,6 @@ import {
   pushSplitArchivesToGitHub,
   verifyGitHubToken,
 } from './utils/githubClient';
-import { loadOfflineSnapshot, saveOfflineSnapshot } from './utils/offlineStore';
 import { sleepWithAbort } from './utils/rateLimiter';
 import { DEFAULT_BASE_PATH, deriveLogPaths, matchesRepoFilter, validateDestination } from './utils/sources';
 
@@ -82,9 +81,6 @@ export default function App() {
   const [user, setUser] = useState<GitHubUser | null>(null);
   const [isDemo, setIsDemo] = useState(false);
   const [isVerifying, setIsVerifying] = useState(false);
-  const [isOffline, setIsOffline] = useState(() =>
-    typeof navigator !== 'undefined' ? navigator.onLine === false : false
-  );
 
   const [extraction, setExtraction] = useState<ExtractionSettings>(() => {
     try {
@@ -168,23 +164,6 @@ export default function App() {
     setLogs((prev) => [...prev.slice(-399), { id, timestamp: nowStamp(), level, message }]);
   }, []);
 
-  useEffect(() => {
-    const handleOnline = () => {
-      setIsOffline(false);
-      appendLog('Network connection restored.', 'success');
-    };
-    const handleOffline = () => {
-      setIsOffline(true);
-      appendLog('Connection went offline — continuing with cached local archives & offline heuristics.', 'warn');
-    };
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-    return () => {
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
-    };
-  }, [appendLog]);
-
   const handleExtractionChange = useCallback(
     <K extends keyof ExtractionSettings>(key: K, value: ExtractionSettings[K]) => {
       setExtraction((prev) => ({ ...prev, [key]: value }));
@@ -236,25 +215,6 @@ export default function App() {
     }));
   }, [commits.length, engines.length, splitArchives.combinedBytes]);
 
-  const persistSnapshot = useCallback(
-    async (
-      nextStats: FetchStats,
-      nextCommits: ClassifiedCommit[],
-      nextEngines: SiphonedEngine[],
-      nextLogs: ActivityEntry[]
-    ) => {
-      if (nextCommits.length === 0 && nextEngines.length === 0) return;
-      await saveOfflineSnapshot({
-        savedAt: new Date().toISOString(),
-        stats: nextStats,
-        commits: nextCommits,
-        engines: nextEngines,
-        logs: nextLogs.slice(-200),
-      });
-    },
-    []
-  );
-
   const handleLoadDemo = useCallback(async () => {
     if (isFetching) return;
     const demoStartedAt = Date.now();
@@ -271,6 +231,7 @@ export default function App() {
       'info'
     );
 
+    // Run immediate heuristic classification (skipping external network calls on initial demo load)
     const heuristicOnlySettings: ExtractionSettings = {
       ...extraction,
       useGemini: false,
@@ -287,72 +248,34 @@ export default function App() {
       for (const b of c.branches) uniqueBranches.add(`${c.repo}:${b}`);
     }
 
-    const demoStats: FetchStats = {
+    setCommits(classified);
+    setEngines(DEMO_ENGINES);
+    setStats({
       reposScanned: DEMO_REPOS.length,
       reposTotal: DEMO_REPOS.length,
       branchesScanned: uniqueBranches.size,
       uniqueCommits: classified.length,
       enginesSiphoned: DEMO_ENGINES.length,
       combinedBytes: 0,
-    };
-    setCommits(classified);
-    setEngines(DEMO_ENGINES);
-    setStats(demoStats);
+    });
     setLastRunDurationMs(Date.now() - demoStartedAt);
     appendLog(
       'Demo archives & unredacted engines compiled. Switch to the Engines tab to inspect full source code.',
       'success'
     );
     addToast('Demo workspace loaded with commit logs and full unredacted engines.', 'success');
-    void persistSnapshot(demoStats, classified, DEMO_ENGINES, []);
-  }, [appendLog, addToast, extraction, isFetching, persistSnapshot]);
-
-  const hasActiveDataRef = useRef(false);
-  useEffect(() => {
-    if (commits.length > 0 || engines.length > 0 || isFetching) {
-      hasActiveDataRef.current = true;
-    }
-  }, [commits.length, engines.length, isFetching]);
+  }, [appendLog, addToast, extraction, isFetching]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('autostart') === '1') {
       void handleLoadDemo();
-      return;
     }
-    if (params.get('fresh') === '1') {
-      return;
-    }
-
-    let cancelled = false;
-    void loadOfflineSnapshot().then((snapshot) => {
-      if (cancelled || !snapshot || hasActiveDataRef.current) return;
-      setCommits(snapshot.commits);
-      setEngines(snapshot.engines);
-      setStats(snapshot.stats);
-      setLogs([
-        ...snapshot.logs,
-        {
-          id: `restore-${Date.now()}`,
-          timestamp: nowStamp(),
-          level: 'info',
-          message: `Restored local offline cache (${snapshot.commits.length} commits, ${snapshot.engines.length} full engines from ${snapshot.savedAt.slice(0, 19).replace('T', ' ')}).`,
-        },
-      ]);
-    });
-
-    return () => {
-      cancelled = true;
-    };
-    // Run once on mount to handle autostart or restore previous offline snapshot
+    // Run only once on mount if ?autostart=1 is present
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleVerifyToken = async () => {
-    if (isOffline) {
-      addToast('Cannot verify token while offline.', 'warning');
-      return;
-    }
     const trimmed = token.trim();
     if (!trimmed) {
       setVerifiedToken('');
@@ -393,34 +316,8 @@ export default function App() {
 
   const hasExternalSources = extraction.sources.trim().length > 0;
 
-  const handleReclassifyOffline = async () => {
-    if (isFetching || commits.length === 0) return;
-    const startedAt = Date.now();
-    appendLog(
-      `Re-classifying ${commits.length} locally loaded commits offline (heuristic & revert engine, zero LLM calls)...`,
-      'info'
-    );
-    const localOnly: ExtractionSettings = {
-      ...extraction,
-      useGemini: false,
-      useLlm: false,
-    };
-    const reclassified = await classifyAndOrchestrate(commits, localOnly, appendLog);
-    setCommits(reclassified);
-    const elapsed = Date.now() - startedAt;
-    setLastRunDurationMs(elapsed);
-    const okTotal = reclassified.filter((c) => c.classification === 'successful').length;
-    const failTotal = reclassified.length - okTotal;
-    appendLog(
-      `Offline local classification finished in ${formatDurationMs(elapsed)}: ${okTotal} successful, ${failTotal} failed.`,
-      'success'
-    );
-    addToast(`Re-classified ${reclassified.length} commits offline in ${formatDurationMs(elapsed)}.`, 'success');
-    void persistSnapshot(stats, reclassified, engines, logs);
-  };
-
   const handleFetchAndClassify = async () => {
-    if ((!user && !hasExternalSources) || isFetching || isOffline) return;
+    if ((!user && !hasExternalSources) || isFetching) return;
     if (extraction.sinceDate && extraction.untilDate && extraction.sinceDate > extraction.untilDate) {
       addToast('The From date must be before the To date.', 'warning');
       return;
@@ -441,13 +338,13 @@ export default function App() {
     setCommits([]);
     setEngines([]);
 
-    let mergedCommits: RawCommit[] = [];
-    let mergedEngines: SiphonedEngine[] = [];
-    let totalRepos = 0;
-    let scannedRepos = 0;
-    let totalBranches = 0;
-
     try {
+      let rawCommits: RawCommit[] = [];
+      let harvestedEngines: SiphonedEngine[] = [];
+      let totalRepos = 0;
+      let scannedRepos = 0;
+      let totalBranches = 0;
+
       if (isDemo) {
         setTaskTimer({
           label: 'Demo workspace',
@@ -465,7 +362,7 @@ export default function App() {
         totalRepos = filteredRepos.length;
         const allowedNames = new Set(filteredRepos.map((r) => r.full_name));
 
-        mergedCommits = DEMO_COMMITS.filter((c) => {
+        rawCommits = DEMO_COMMITS.filter((c) => {
           if (!allowedNames.has(c.repo)) return false;
           const dateOnly = c.date.slice(0, 10);
           if (extraction.sinceDate && dateOnly < extraction.sinceDate) return false;
@@ -476,13 +373,13 @@ export default function App() {
           authorEmail: extraction.includeEmails ? c.authorEmail : undefined,
         }));
 
-        mergedEngines = extraction.siphonEngines
+        harvestedEngines = extraction.siphonEngines
           ? DEMO_ENGINES.filter((e) => allowedNames.has(e.repo))
           : [];
 
         scannedRepos = filteredRepos.length;
         const bSet = new Set<string>();
-        for (const c of mergedCommits) {
+        for (const c of rawCommits) {
           for (const b of c.branches) bSet.add(`${c.repo}:${b}`);
         }
         totalBranches = bSet.size;
@@ -491,8 +388,8 @@ export default function App() {
           reposScanned: scannedRepos,
           reposTotal: totalRepos,
           branchesScanned: totalBranches,
-          uniqueCommits: mergedCommits.length,
-          enginesSiphoned: mergedEngines.length,
+          uniqueCommits: rawCommits.length,
+          enginesSiphoned: harvestedEngines.length,
           combinedBytes: 0,
         });
       } else {
@@ -525,6 +422,9 @@ export default function App() {
           addToast('No repositories matched your filters.', 'warning');
           return;
         }
+
+        const mergedCommits: RawCommit[] = [];
+        const mergedEngines: SiphonedEngine[] = [];
 
         for (let repoIndex = 0; repoIndex < repos.length; repoIndex += 1) {
           const repo = repos[repoIndex];
@@ -607,15 +507,9 @@ export default function App() {
               );
             }
           } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (controller.signal.aborted || msg === 'Operation cancelled.') {
-              throw err;
-            }
             scannedRepos += 1;
+            const msg = err instanceof Error ? err.message : String(err);
             appendLog(`Error scanning ${repo.full_name}: ${msg}`, 'warn');
-            if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-              throw new Error('Network went offline during repository scan.');
-            }
           }
 
           if (repoIndex + 1 < totalRepos) {
@@ -630,6 +524,7 @@ export default function App() {
           }
         }
 
+        // Sort newest first
         mergedCommits.sort((a, b) => (b.date > a.date ? 1 : -1));
 
         if (extraction.ciLookup && mergedCommits.length > 0) {
@@ -656,11 +551,14 @@ export default function App() {
             }
           }
         }
+
+        rawCommits = mergedCommits;
+        harvestedEngines = mergedEngines;
       }
 
       setProgressPct(72);
       const classified = await classifyAndOrchestrate(
-        mergedCommits,
+        rawCommits,
         extraction,
         appendLog,
         controller.signal,
@@ -675,71 +573,23 @@ export default function App() {
       );
 
       setCommits(classified);
-      setEngines(mergedEngines);
+      setEngines(harvestedEngines);
       setProgressPct(100);
       const totalElapsedMs = Date.now() - runStartedAt;
       const okTotal = classified.filter((c) => c.classification === 'successful').length;
       const failTotal = classified.length - okTotal;
       appendLog(
-        `Archive compiled in ${formatDurationMs(totalElapsedMs)}: ${okTotal} successful, ${failTotal} failed, ${mergedEngines.length} full engines across ${scannedRepos} repositories.`,
+        `Archive compiled in ${formatDurationMs(totalElapsedMs)}: ${okTotal} successful, ${failTotal} failed, ${harvestedEngines.length} full engines across ${scannedRepos} repositories.`,
         'success'
       );
       addToast(
-        `Compiled ${classified.length} commits & ${mergedEngines.length} full engines in ${formatDurationMs(totalElapsedMs)}.`,
+        `Compiled ${classified.length} commits & ${harvestedEngines.length} full engines in ${formatDurationMs(totalElapsedMs)}.`,
         'success'
-      );
-      void persistSnapshot(
-        {
-          reposScanned: scannedRepos,
-          reposTotal: totalRepos,
-          branchesScanned: totalBranches,
-          uniqueCommits: classified.length,
-          enginesSiphoned: mergedEngines.length,
-          combinedBytes: 0,
-        },
-        classified,
-        mergedEngines,
-        logs
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       appendLog(`Extraction stopped: ${msg}`, 'error');
-
-      // Always preserve partial commits & unredacted engines harvested before interruption/offline
-      if (mergedCommits.length > 0 || mergedEngines.length > 0) {
-        const offlineFallbackSettings: ExtractionSettings = {
-          ...extraction,
-          useGemini: false,
-          useLlm: false,
-        };
-        const partialClassified = await classifyAndOrchestrate(
-          mergedCommits,
-          offlineFallbackSettings,
-          appendLog
-        );
-        setCommits(partialClassified);
-        setEngines(mergedEngines);
-        const partialStats: FetchStats = {
-          reposScanned: scannedRepos,
-          reposTotal: totalRepos,
-          branchesScanned: totalBranches,
-          uniqueCommits: partialClassified.length,
-          enginesSiphoned: mergedEngines.length,
-          combinedBytes: 0,
-        };
-        setStats(partialStats);
-        appendLog(
-          `Preserved partial offline archive: ${partialClassified.length} commits and ${mergedEngines.length} full unredacted engines saved locally.`,
-          'warn'
-        );
-        addToast(
-          `Saved ${partialClassified.length} commits & ${mergedEngines.length} engines collected before interruption.`,
-          'warning'
-        );
-        void persistSnapshot(partialStats, partialClassified, mergedEngines, logs);
-      } else {
-        addToast(msg, 'error');
-      }
+      addToast(msg, 'error');
     } finally {
       setLastRunDurationMs(Date.now() - runStartedAt);
       setTaskTimer(null);
@@ -754,11 +604,6 @@ export default function App() {
   };
 
   const handleTestGemini = async () => {
-    if (isOffline) {
-      setGeminiStatusText('Offline — cannot reach Gemini server endpoint.');
-      addToast('Offline mode active.', 'warning');
-      return;
-    }
     setIsTestingGemini(true);
     setGeminiStatusText('Testing...');
     try {
@@ -788,11 +633,6 @@ export default function App() {
   };
 
   const handleTestNvidia = async () => {
-    if (isOffline) {
-      setNvidiaStatusText('Offline — cannot reach NVIDIA NIM relay.');
-      addToast('Offline mode active.', 'warning');
-      return;
-    }
     setIsTestingNvidia(true);
     setNvidiaStatusText('Testing...');
     try {
@@ -815,10 +655,6 @@ export default function App() {
   };
 
   const handlePushToGitHub = async () => {
-    if (isOffline) {
-      addToast('Cannot push to GitHub while offline. Use Download all to export locally.', 'warning');
-      return;
-    }
     try {
       validateDestination(destination.targetRepo, destination.targetBranch, destination.targetPath);
     } catch (err) {
@@ -957,7 +793,7 @@ export default function App() {
               Dual-LLM Commit History &amp; Footprint Classifier
             </h1>
             <p className="text-sm text-slate-400 mt-1.5 max-w-2xl leading-relaxed">
-              Aggregate multi-branch GitHub commits and full unredacted runtime engines in one pass, classify outcomes with Gemini 4 Carbon High Thinking &amp; NVIDIA NIM (with automatic offline &amp; quota heuristic fallback), and push split archives to V1.
+              Aggregate multi-branch GitHub commits and full unredacted runtime engines in one pass, classify outcomes with Gemini 4 Carbon High Thinking &amp; NVIDIA NIM, and push split archives to V1.
             </p>
           </div>
           <p className="text-xs font-mono text-slate-400 shrink-0">
@@ -982,10 +818,7 @@ export default function App() {
               onChange={handleExtractionChange}
               canFetch={Boolean(user) || hasExternalSources}
               isFetching={isFetching}
-              isOffline={isOffline}
-              hasLocalData={commits.length > 0 || engines.length > 0}
               onFetch={() => void handleFetchAndClassify()}
-              onReclassifyOffline={() => void handleReclassifyOffline()}
               onStop={handleStop}
               onTestGemini={handleTestGemini}
               onTestNvidia={handleTestNvidia}

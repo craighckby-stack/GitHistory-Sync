@@ -24,7 +24,6 @@ import {
   scoreEngineFilePath,
   selectEngineTreePaths,
 } from './engineHarvester';
-import { isTerminalAiQuotaOrOfflineError } from './aiOrchestrator';
 import { computeAiBatchCooldownMs, computeGitHubCooldown, fetchWithTimeout } from './rateLimiter';
 import type { ClassifiedCommit, LlmVerdict } from '../types/git';
 
@@ -474,15 +473,6 @@ test('detectRevertedShas handles 10,000 commits quickly via prefix indexing', ()
   assert.equal(reverted.has((42).toString(16).padStart(40, '0')), true);
   assert.ok(elapsed < 1000, `Expected <1000ms for 10k commits, took ${elapsed}ms`);
 });
-
-test('isTerminalAiQuotaOrOfflineError detects quota exhaustion and offline conditions immediately', () => {
-  assert.equal(isTerminalAiQuotaOrOfflineError('Gemini quota exceeded (429 RESOURCE_EXHAUSTED)'), true);
-  assert.equal(isTerminalAiQuotaOrOfflineError('NVIDIA API key is missing.'), true);
-  assert.equal(isTerminalAiQuotaOrOfflineError('Failed to fetch'), true);
-  assert.equal(isTerminalAiQuotaOrOfflineError('Request timed out after 60s'), true);
-  assert.equal(isTerminalAiQuotaOrOfflineError('Unexpected JSON syntax error'), false);
-});
-
 
 
 

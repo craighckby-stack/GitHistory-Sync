@@ -130,12 +130,6 @@ async function callNvidiaBatch(
   return data.verdicts ?? [];
 }
 
-export function isTerminalAiQuotaOrOfflineError(message: string): boolean {
-  return /429|RESOURCE_EXHAUSTED|quota|limit:\s*0|billing|not configured|missing|rejected|401|402|403|404|Failed to fetch|NetworkError|ECONNREFUSED|ENOTFOUND|offline|timed out/i.test(
-    message
-  );
-}
-
 export function shouldUseModels(settings: ExtractionSettings): {
   runGemini: boolean;
   runNvidia: boolean;
@@ -188,18 +182,7 @@ export async function classifyAndOrchestrate(
     'info'
   );
 
-  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-  const { runGemini: cfgGemini, runNvidia: cfgNvidia, strategy } = shouldUseModels(settings);
-  let geminiTripped = !cfgGemini || isOffline;
-  let nvidiaTripped = !cfgNvidia || isOffline;
-
-  if (isOffline && (cfgGemini || cfgNvidia) && ambiguousQueue.length > 0) {
-    onLog(
-      'Offline mode detected — skipping cloud LLM requests and completing classification locally via deterministic heuristics.',
-      'warn'
-    );
-  }
-
+  const { runGemini, runNvidia, strategy } = shouldUseModels(settings);
   const eligible = ambiguousQueue.filter((c) => settings.nvPrivate || !c.isPrivate);
 
   if (!settings.nvPrivate && ambiguousQueue.some((c) => c.isPrivate)) {
@@ -210,23 +193,12 @@ export async function classifyAndOrchestrate(
   const nvidiaMap = new Map<string, LlmVerdict>();
   const tieBreakerMap = new Map<string, LlmVerdict>();
   let loggedBackupNotice = false;
-  let geminiFailures = 0;
-  let nvidiaFailures = 0;
 
-  if (eligible.length > 0 && (!geminiTripped || !nvidiaTripped)) {
+  if (eligible.length > 0 && (runGemini || runNvidia)) {
     const batchSize = 15;
     const totalBatches = Math.ceil(eligible.length / batchSize);
     for (let i = 0; i < eligible.length; i += batchSize) {
       if (signal?.aborted) throw new Error('Operation cancelled.');
-      if (geminiTripped && nvidiaTripped) {
-        const remaining = eligible.length - i;
-        onLog(
-          `All enabled LLMs reached quota/offline limits — classifying remaining ${remaining} commit(s) locally with zero interruption.`,
-          'warn'
-        );
-        break;
-      }
-
       const batchNum = Math.floor(i / batchSize) + 1;
       const slice = eligible.slice(i, i + batchSize);
       const batchStartedAt = Date.now();
@@ -245,12 +217,11 @@ export async function classifyAndOrchestrate(
 
       const tasks: Promise<void>[] = [];
 
-      if (!geminiTripped) {
+      if (runGemini) {
         const gemRole = strategy === 'specialist' ? 'specialist_success' : 'primary';
         tasks.push(
           callGeminiBatch(payload, gemRole, settings.useGeminiBackup, undefined, signal)
             .then(({ verdicts, modelUsed, usedBackup, primaryError }) => {
-              geminiFailures = 0;
               if (usedBackup && !loggedBackupNotice) {
                 loggedBackupNotice = true;
                 onLog(
@@ -269,22 +240,12 @@ export async function classifyAndOrchestrate(
             })
             .catch((err) => {
               const msg = err instanceof Error ? err.message : String(err);
-              if (signal?.aborted || msg === 'Operation cancelled.') throw err;
-              geminiFailures += 1;
-              if (isTerminalAiQuotaOrOfflineError(msg) || geminiFailures >= 2) {
-                geminiTripped = true;
-                onLog(
-                  `Gemini limit/offline reached (${msg}) — bypassing Gemini for remaining batches so processing continues locally.`,
-                  'warn'
-                );
-              } else {
-                onLog(`Gemini review error: ${msg}`, 'error');
-              }
+              onLog(`Gemini review error: ${msg}`, 'error');
             })
         );
       }
 
-      if (!nvidiaTripped) {
+      if (runNvidia) {
         const nvRole = strategy === 'specialist' ? 'specialist_risk' : 'primary';
         tasks.push(
           callNvidiaBatch(
@@ -298,7 +259,6 @@ export async function classifyAndOrchestrate(
             signal
           )
             .then((verdicts) => {
-              nvidiaFailures = 0;
               for (const v of verdicts) nvidiaMap.set(v.sha, v);
               onLog(
                 `NVIDIA NIM (${settings.nvModel}) reviewed ${verdicts.length} commits (batch ${batchNum}/${totalBatches} in ${formatDurationMs(Date.now() - batchStartedAt)}).`,
@@ -307,33 +267,12 @@ export async function classifyAndOrchestrate(
             })
             .catch((err) => {
               const msg = err instanceof Error ? err.message : String(err);
-              if (signal?.aborted || msg === 'Operation cancelled.') throw err;
-              nvidiaFailures += 1;
-              if (isTerminalAiQuotaOrOfflineError(msg) || nvidiaFailures >= 2) {
-                nvidiaTripped = true;
-                onLog(
-                  `NVIDIA NIM limit/offline reached (${msg}) — bypassing NVIDIA for remaining batches.`,
-                  'warn'
-                );
-              } else {
-                onLog(`NVIDIA NIM review error: ${msg}`, 'error');
-              }
+              onLog(`NVIDIA NIM review error: ${msg}`, 'error');
             })
         );
       }
 
       await Promise.all(tasks);
-
-      if (geminiTripped && nvidiaTripped) {
-        const remaining = eligible.length - (i + batchSize);
-        if (remaining > 0) {
-          onLog(
-            `LLM limit/offline circuit breaker active — finishing ${remaining} remaining ambiguous commit(s) locally without LLMs.`,
-            'warn'
-          );
-        }
-        break;
-      }
 
       if (i + batchSize < eligible.length) {
         const cooldownMs = computeAiBatchCooldownMs(0);
@@ -348,7 +287,7 @@ export async function classifyAndOrchestrate(
     }
 
     // Check for Consensus disagreements requiring a Gemini tie-breaker
-    if (strategy === 'consensus' && !geminiTripped && cfgNvidia) {
+    if (strategy === 'consensus' && runGemini && runNvidia) {
       const disagreements: RawCommit[] = [];
       const disagreementCtx: Record<string, { gemini?: LlmVerdict; nvidia?: LlmVerdict }> = {};
 
@@ -395,7 +334,7 @@ export async function classifyAndOrchestrate(
           );
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          onLog(`Tie-breaker skipped (${msg}); keeping primary verdict.`, 'warn');
+          onLog(`Tie-breaker escalation failed: ${msg}`, 'error');
         }
       }
     }

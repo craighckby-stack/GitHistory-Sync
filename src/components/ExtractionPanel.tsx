@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ChevronDown, Cpu, DownloadCloud, ListPlus, Loader2, Square, WifiOff } from 'lucide-react';
+import { ChevronDown, DownloadCloud, ListPlus, Loader2, Square } from 'lucide-react';
 import type { AiStrategy, BranchScope, ExtractionSettings } from '../types/git';
 import { CURATED_PRESETS, appendPresetToSources } from '../utils/sources';
 
@@ -8,10 +8,7 @@ interface ExtractionPanelProps {
   onChange: <K extends keyof ExtractionSettings>(key: K, value: ExtractionSettings[K]) => void;
   canFetch: boolean;
   isFetching: boolean;
-  isOffline: boolean;
-  hasLocalData: boolean;
   onFetch: () => void;
-  onReclassifyOffline: () => void;
   onStop: () => void;
   onTestGemini: () => Promise<void>;
   onTestNvidia: () => Promise<void>;
@@ -26,10 +23,7 @@ export function ExtractionPanel({
   onChange,
   canFetch,
   isFetching,
-  isOffline,
-  hasLocalData,
   onFetch,
-  onReclassifyOffline,
   onStop,
   onTestGemini,
   onTestNvidia,
@@ -501,38 +495,16 @@ export function ExtractionPanel({
         </details>
 
         <div className="pt-2 space-y-2">
-          {isOffline && (
-            <div className="flex items-start gap-2 rounded-lg border border-amber-700/60 bg-amber-950/40 px-3 py-2 text-xs text-amber-200 leading-relaxed">
-              <WifiOff className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
-              <span>
-                You are offline. Remote GitHub/LLM calls are paused, while locally cached commits, full engines, exports, and heuristic classification remain active.
-              </span>
-            </div>
-          )}
-
           {!isFetching ? (
-            <>
-              <button
-                type="button"
-                onClick={onFetch}
-                disabled={!canFetch || isOffline}
-                className="w-full flex items-center justify-center gap-2 text-sm font-semibold py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors whitespace-nowrap disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-              >
-                <DownloadCloud className="w-4 h-4" aria-hidden="true" />
-                {isOffline ? 'Offline (remote pull unavailable)' : 'Pull & classify commit history'}
-              </button>
-
-              {hasLocalData && (
-                <button
-                  type="button"
-                  onClick={onReclassifyOffline}
-                  className="w-full flex items-center justify-center gap-2 text-xs font-medium py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors whitespace-nowrap focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-                >
-                  <Cpu className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
-                  Re-classify loaded archive locally (no LLM)
-                </button>
-              )}
-            </>
+            <button
+              type="button"
+              onClick={onFetch}
+              disabled={!canFetch}
+              className="w-full flex items-center justify-center gap-2 text-sm font-semibold py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors whitespace-nowrap disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+            >
+              <DownloadCloud className="w-4 h-4" aria-hidden="true" />
+              Pull &amp; classify commit history
+            </button>
           ) : (
             <button
               type="button"
